@@ -4,11 +4,10 @@ Styr SG Smart LEDDim-dæmpere (fx LEDDim Smart Push, `@MK…`) direkte over Blue
 
 Afprøvet: LEDDim Smart Push (Gen2, `@MK`), passphrase 1234, tænd, sluk, dæmp og status.
 
-## Installation via HACS
-HACS > menu > **Custom repositories** > tilføj denne repo-URL med typen **Integration**, installér **SG LEDDim (CSRmesh)** og genstart HA.
+Det er "udviklet" med stor hjælp fra Claude. Brug det på eget ansvar.
 
 ## Krav
-- HA skal have mindst én Bluetooth-adapter, der **kan forbinde**: indbygget/USB-Bluetooth i serveren, eller en ESP32 med ESPHome `bluetooth_proxy` og `active: true` (se nederst).
+- HA skal have mindst én Bluetooth-adapter, der **kan forbinde**: indbygget/USB-Bluetooth, eller en ESP32 med ESPHome `bluetooth_proxy` og `active: true` (se nederst).
 - Kun én dæmper skal være inden for rækkevidde. Dæmperne sender beskederne videre til hinanden.
 - Luk SG-appen på telefonen, mens HA styrer (en dæmper kan kun have én forbindelse ad gangen).
 
