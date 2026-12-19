@@ -1,0 +1,46 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "SG LEDDim (CSRmesh)",
+        "description": "SG Smart dimmers over Bluetooth.",
+        "data": {
+          "passphrase": "Network passphrase",
+          "location": "Location id (hex, e.g. 0x1A2B)",
+          "devices": "Dimmers: one per line, 'Name = mesh id'",
+          "bridge": "Always connect through this MAC (optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_location": "Invalid location id",
+      "invalid_devices": "One dimmer per line, like 'Kitchen = 0x8012'"
+    },
+    "abort": {
+      "already_configured": "Already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "SG LEDDim (CSRmesh)",
+        "data": {
+          "passphrase": "Network passphrase",
+          "location": "Location id (hex, e.g. 0x1A2B)",
+          "devices": "Dimmers: one per line, 'Name = mesh id'",
+          "bridge": "Always connect through this MAC (optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_location": "Invalid location id",
+      "invalid_devices": "One dimmer per line, like 'Kitchen = 0x8012'"
+    }
+  },
+  "services": {
+    "discover": {
+      "name": "Discover SG devices",
+      "description": "Asks the mesh for names; answers are logged."
+    }
+  }
+}

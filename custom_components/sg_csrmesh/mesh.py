@@ -1,0 +1,268 @@
+"""Forbindelsen til SG's CSRmesh gennem Home Assistants Bluetooth (også ESPHome-proxyer)."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable
+
+from bleak.exc import BleakError
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
+
+from homeassistant.components import bluetooth
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers.storage import Store
+
+from . import csrmesh
+from .const import CHAR_8003, CHAR_8004, DOMAIN, SERVICE_FEF1, SG_OUI
+
+_LOGGER = logging.getLogger(__name__)
+
+# En mesh-node lægger typisk GATT-forbindelsen på ca. 10 s efter tilslutning.
+MAX_LINK_AGE = 7.0
+# Hold forbindelsen lidt efter sidste kommando, så flere kommandoer kan dele den
+# og statussvaret kan nå at komme.
+LINGER = 3.0
+STORE_VERSION = 1
+
+
+class SGMesh:
+    """Ejer nøglen, sekvensnummeret og den ene GATT-forbindelse til meshen."""
+
+    def __init__(self, hass: HomeAssistant, entry_id: str, passphrase: str, location: int,
+                 devices: dict[int, str], bridge: str | None) -> None:
+        self.hass = hass
+        self.key = csrmesh.network_key(passphrase)
+        self.location = location
+        self.devices = devices
+        self.bridge = bridge.upper() if bridge else None
+        self._store: Store = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry_id}")
+        self._seq = 0
+        self._tid = 0
+        self._listeners: dict[int, list[Callable[[bool, int], None]]] = {}
+        self.states: dict[int, tuple[bool, int]] = {}
+        self.last_seen: dict[int, float] = {}
+        self.names: dict[int, str] = {}
+        self._lock = asyncio.Lock()
+        self._client: BleakClientWithServiceCache | None = None
+        self._connected_at = 0.0
+        self._idle_task: asyncio.TimerHandle | None = None
+        self._pending8003: bytes | None = None
+        self._seen: dict[bytes, float] = {}
+        self._unsub: CALLBACK_TYPE | None = None
+
+    # ----------------------------------------------------------------- start/stop
+
+    async def async_start(self) -> None:
+        data = await self._store.async_load() or {}
+        self._seq = int(data.get("seq", 0))
+        self._unsub = bluetooth.async_register_callback(
+            self.hass,
+            self._on_advertisement,
+            bluetooth.BluetoothCallbackMatcher(service_data_uuid=SERVICE_FEF1, connectable=False),
+            bluetooth.BluetoothScanningMode.PASSIVE,
+        )
+        # Spørg alle om status lidt efter start (uden at forsinke opstarten).
+        self.hass.async_create_background_task(self._initial_poll(), f"{DOMAIN}_initial_poll")
+
+    async def async_stop(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+        await self._disconnect()
+        await self._save()
+
+    async def _initial_poll(self) -> None:
+        await asyncio.sleep(10)
+        try:
+            await self.async_request_status(list(self.devices))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Første statusforespørgsel fejlede: %s", err)
+
+    # ----------------------------------------------------------------- lyttere
+
+    @callback
+    def add_listener(self, mesh_id: int, cb: Callable[[bool, int], None]) -> CALLBACK_TYPE:
+        self._listeners.setdefault(mesh_id, []).append(cb)
+
+        def remove() -> None:
+            self._listeners[mesh_id].remove(cb)
+
+        return remove
+
+    @callback
+    def _on_advertisement(self, info: bluetooth.BluetoothServiceInfoBleak,
+                          change: bluetooth.BluetoothChange) -> None:
+        data = info.service_data.get(SERVICE_FEF1)
+        if data and 18 <= len(data) <= 38:
+            self._handle_frame(bytes(data))
+
+    @callback
+    def _handle_frame(self, frame: bytes) -> bool:
+        now = time.monotonic()
+        sig = frame[:-1]
+        if sig in self._seen:
+            return True
+        if len(self._seen) > 500:
+            self._seen = {k: t for k, t in self._seen.items() if now - t < 30}
+        res = csrmesh.decrypt_packet(self.key, frame)
+        if res is None:
+            return False
+        self._seen[sig] = now
+        _seq, src, plain = res
+        if src == csrmesh.SOURCE:
+            return True
+        status = csrmesh.parse_status(src, plain)
+        if status and status[1] == self.location:
+            mesh_id, _loc, on, level = status
+            self.last_seen[mesh_id] = now
+            self._set_state(mesh_id, on, level)
+            return True
+        name = csrmesh.parse_name(src, plain)
+        if name:
+            mesh_id, loc, text = name
+            self.names[mesh_id] = text
+            self.last_seen[mesh_id] = now
+            _LOGGER.info("SG-enhed %s har mesh id 0x%04X, location 0x%04X", text, mesh_id, loc)
+            return True
+        if src in self.devices:
+            self.last_seen[src] = now
+        _LOGGER.debug("Mesh-besked fra 0x%04X: %s", src, plain.hex())
+        return True
+
+    @callback
+    def _set_state(self, mesh_id: int, on: bool, level: int) -> None:
+        prev = self.states.get(mesh_id)
+        if on and level == 0 and prev and prev[1]:
+            level = prev[1]  # "tændt på sidste niveau"
+        self.states[mesh_id] = (on, level)
+        for cb in list(self._listeners.get(mesh_id, [])):
+            cb(on, level)
+
+    # ----------------------------------------------------------------- afsendelse
+
+    async def async_set_level(self, mesh_id: int, level: int | None, on: bool) -> None:
+        """Tænd (evt. på niveau 1-100) eller sluk."""
+        lvl = 0 if (not on or level is None) else max(1, min(100, level))
+        await self._send([csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on)] * 2)
+        if on:
+            self._set_state(mesh_id, True, lvl)
+        else:
+            prev = self.states.get(mesh_id)
+            self.states[mesh_id] = (False, prev[1] if prev else 0)
+            for cb in list(self._listeners.get(mesh_id, [])):
+                cb(False, self.states[mesh_id][1])
+
+    async def async_request_status(self, mesh_ids: list[int]) -> None:
+        await self._send([csrmesh.status_get_data(m, self.location) for m in mesh_ids])
+
+    async def async_discover(self) -> None:
+        await self._send([csrmesh.name_get_data(0), csrmesh.name_get_data(self.location)])
+
+    def _next_tid(self) -> int:
+        self._tid = (self._tid + 1) & 0xFFFF
+        return self._tid
+
+    def _next_seq(self) -> int:
+        seq = max(self._seq + 1, int(time.time() * 4) & 0xFFFFFF) & 0xFFFFFF
+        self._seq = seq or 1
+        return self._seq
+
+    async def _save(self) -> None:
+        await self._store.async_save({"seq": self._seq})
+
+    async def _send(self, payloads: list[bytes]) -> None:
+        async with self._lock:
+            for attempt in range(2):
+                try:
+                    client = await self._ensure_connected()
+                    for data in payloads:
+                        await self._write(client, csrmesh.make_packet(self.key, self._next_seq(), data))
+                        await asyncio.sleep(0.15)
+                    break
+                except (BleakError, TimeoutError, OSError) as err:
+                    _LOGGER.debug("Sendefejl (forsøg %s): %s", attempt + 1, err)
+                    await self._disconnect()
+                    if attempt:
+                        raise
+            self.hass.async_create_task(self._save())
+            self._schedule_idle()
+
+    async def _write(self, client: BleakClientWithServiceCache, packet: bytes) -> None:
+        if len(packet) <= csrmesh.GATT_PART_MAX:
+            await client.write_gatt_char(CHAR_8004, packet, response=True)
+        else:
+            await client.write_gatt_char(CHAR_8003, packet[:csrmesh.GATT_PART_MAX], response=True)
+            await asyncio.sleep(0.025)
+            await client.write_gatt_char(CHAR_8004, packet[csrmesh.GATT_PART_MAX:], response=True)
+
+    # ----------------------------------------------------------------- forbindelse
+
+    def _pick_bridge(self):
+        candidates = []
+        for info in bluetooth.async_discovered_service_info(self.hass, connectable=True):
+            addr = info.address.upper()
+            if self.bridge and addr != self.bridge:
+                continue
+            name = info.name or ""
+            if addr.startswith(SG_OUI) or name.startswith("@") or SERVICE_FEF1 in info.service_uuids:
+                candidates.append(info)
+        if not candidates:
+            raise BleakError("Ingen SG-dæmper inden for rækkevidde af en forbindelsesklar Bluetooth-adapter/proxy")
+        best = max(candidates, key=lambda i: i.rssi or -999)
+        return best.device
+
+    async def _ensure_connected(self) -> BleakClientWithServiceCache:
+        if self._client and self._client.is_connected and time.monotonic() - self._connected_at < MAX_LINK_AGE:
+            return self._client
+        await self._disconnect()
+        device = self._pick_bridge()
+        _LOGGER.debug("Forbinder til %s", device.address)
+        client = await establish_connection(BleakClientWithServiceCache, device, f"SG {device.address}",
+                                            max_attempts=3)
+        self._pending8003 = None
+        try:
+            await client.start_notify(CHAR_8004, self._on8004)
+            await client.start_notify(CHAR_8003, self._on8003)
+        except BleakError as err:
+            _LOGGER.debug("Notifikationer: %s", err)
+        self._client = client
+        self._connected_at = time.monotonic()
+        return client
+
+    def _on8003(self, _char, data: bytearray) -> None:
+        self._pending8003 = bytes(data)
+
+    def _on8004(self, _char, data: bytearray) -> None:
+        part = bytes(data)
+        pending, self._pending8003 = self._pending8003, None
+        self.hass.loop.call_soon_threadsafe(self._feed, pending, part)
+
+    @callback
+    def _feed(self, pending: bytes | None, part: bytes) -> None:
+        if pending and self._handle_frame(pending + part):
+            return
+        self._handle_frame(part)
+
+    def _schedule_idle(self) -> None:
+        if self._idle_task:
+            self._idle_task.cancel()
+        self._idle_task = self.hass.loop.call_later(
+            LINGER, lambda: self.hass.async_create_task(self._idle_disconnect()))
+
+    async def _idle_disconnect(self) -> None:
+        if self._lock.locked():
+            return
+        async with self._lock:
+            await self._disconnect()
+
+    async def _disconnect(self) -> None:
+        if self._idle_task:
+            self._idle_task.cancel()
+            self._idle_task = None
+        client, self._client = self._client, None
+        if client:
+            try:
+                await client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass

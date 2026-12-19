@@ -1,0 +1,17 @@
+"""Konstanter for SG LEDDim (CSRmesh)."""
+
+DOMAIN = "sg_csrmesh"
+
+CONF_PASSPHRASE = "passphrase"
+CONF_LOCATION = "location"
+CONF_DEVICES = "devices"
+CONF_BRIDGE = "bridge"
+
+DEFAULT_PASSPHRASE = "1234"
+DEFAULT_LOCATION = ""
+DEFAULT_DEVICES = ""
+
+SERVICE_FEF1 = "0000fef1-0000-1000-8000-00805f9b34fb"
+CHAR_8003 = "c4edc000-9daf-11e3-8003-00025b000b00"
+CHAR_8004 = "c4edc000-9daf-11e3-8004-00025b000b00"
+SG_OUI = "00:01:C2"

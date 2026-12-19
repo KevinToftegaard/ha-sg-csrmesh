@@ -1,0 +1,54 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "SG LEDDim (CSRmesh)",
+        "description": "Dine SG Smart-dæmpere over Bluetooth. Mesh id og location id findes med testscriptet sg_test.py.",
+        "data": {
+          "passphrase": "Netværkets passphrase",
+          "location": "Location id (hex, fx 0x1A2B)",
+          "devices": "Dæmpere: én pr. linje, 'Navn = mesh id'",
+          "bridge": "Forbind altid gennem denne MAC (valgfri)"
+        },
+        "data_description": {
+          "passphrase": "1234 medmindre Network Isolation er slået til i SG-appen.",
+          "bridge": "Tom = den dæmper med stærkest signal."
+        }
+      }
+    },
+    "error": {
+      "invalid_location": "Ugyldigt location id",
+      "invalid_devices": "Skriv én dæmper pr. linje som 'Køkken = 0x8012'"
+    },
+    "abort": {
+      "already_configured": "Allerede sat op"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "SG LEDDim (CSRmesh)",
+        "data": {
+          "passphrase": "Netværkets passphrase",
+          "location": "Location id (hex, fx 0x1A2B)",
+          "devices": "Dæmpere: én pr. linje, 'Navn = mesh id'",
+          "bridge": "Forbind altid gennem denne MAC (valgfri)"
+        },
+        "data_description": {
+          "passphrase": "1234 medmindre Network Isolation er slået til i SG-appen.",
+          "bridge": "Tom = den dæmper med stærkest signal."
+        }
+      }
+    },
+    "error": {
+      "invalid_location": "Ugyldigt location id",
+      "invalid_devices": "Skriv én dæmper pr. linje som 'Køkken = 0x8012'"
+    }
+  },
+  "services": {
+    "discover": {
+      "name": "Find SG-enheder",
+      "description": "Spørger meshen efter navne. Svarene (navn, mesh id, location) står i loggen."
+    }
+  }
+}
