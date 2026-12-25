@@ -1,10 +1,10 @@
 # SG LEDDim (CSRmesh) til Home Assistant
 
-Styr SG Smart LEDDim-dæmpere (fx LEDDim Smart Push, `@MK…`) direkte over Bluetooth fra Home Assistant, uden SG-gateway. Dæmperne taler Qualcomms CSRmesh, og integrationen bruger HA's egen Bluetooth, så den virker både med Bluetooth i serveren og med ESPHome Bluetooth-proxyer.
+Styr SG Smart LEDDim-dæmpere (fx LEDDim Smart Push, `@MK…`) direkte over Bluetooth fra Home Assistant, uden SG-gateway. Dæmperne taler Qualcomms CSRmesh, og integrationen bruger Bluetooth fx M5Stack Atom Lite ESP32 forbundet til Home Assistant.
 
 Afprøvet: LEDDim Smart Push (Gen2, `@MK`), passphrase 1234, tænd, sluk, dæmp og status.
 
-Det er "udviklet" med stor hjælp fra Claude. Brug det på eget ansvar.
+Det er "udviklet" med stor hjælp fra Claude. Brug det på eget ansvar. Du kan bruge appen nRF Connect til at se, om du kan finde dine dæmpere.
 
 ## Krav
 - HA skal have mindst én Bluetooth-adapter, der **kan forbinde**: indbygget/USB-Bluetooth, eller en ESP32 med ESPHome `bluetooth_proxy` og `active: true` (se nederst).
