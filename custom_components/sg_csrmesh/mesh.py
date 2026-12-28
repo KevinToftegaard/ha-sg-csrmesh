@@ -60,6 +60,7 @@ class SGMesh:
         self._seq = int(data.get("seq", 0))
         # tid gemmes også, så den aldrig starter forfra (en dæmper kan afvise en gammel tid).
         self._tid = int(data.get("tid", int(time.time()) & 0xFFFF))
+        self.names.update({int(k): v for k, v in data.get("names", {}).items()})
         self._unsub = bluetooth.async_register_callback(
             self.hass,
             self._on_advertisement,
@@ -79,6 +80,9 @@ class SGMesh:
     async def _initial_poll(self) -> None:
         await asyncio.sleep(10)
         try:
+            # Navnene fortæller hvilken dæmper (MAC) der har hvilket mesh id.
+            await self.async_discover()
+            await asyncio.sleep(3)
             await self.async_request_status(list(self.devices))
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Første statusforespørgsel fejlede: %s", err)
@@ -133,7 +137,9 @@ class SGMesh:
         name = csrmesh.parse_name(src, plain)
         if name:
             mesh_id, loc, text = name
-            self.names[mesh_id] = text
+            if self.names.get(mesh_id) != text:
+                self.names[mesh_id] = text
+                self.hass.async_create_task(self._save())
             self.last_seen[mesh_id] = now
             _LOGGER.info("SG-enhed %s har mesh id 0x%04X, location 0x%04X", text, mesh_id, loc)
             return True
@@ -155,7 +161,8 @@ class SGMesh:
     async def async_set_level(self, mesh_id: int, level: int | None, on: bool) -> None:
         """Tænd (evt. på niveau 1-100) eller sluk."""
         lvl = 0 if (not on or level is None) else max(1, min(100, level))
-        await self._send([csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on)] * 2)
+        await self._send([csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on)] * 2
+                         + [csrmesh.status_get_data(mesh_id, self.location)], avoid=mesh_id)
         if on:
             self._set_state(mesh_id, True, lvl)
         else:
@@ -180,13 +187,14 @@ class SGMesh:
         return self._seq
 
     async def _save(self) -> None:
-        await self._store.async_save({"seq": self._seq, "tid": self._tid})
+        await self._store.async_save({"seq": self._seq, "tid": self._tid,
+                                      "names": {str(k): v for k, v in self.names.items()}})
 
-    async def _send(self, payloads: list[bytes]) -> None:
+    async def _send(self, payloads: list[bytes], avoid: int | None = None) -> None:
         async with self._lock:
             for attempt in range(2):
                 try:
-                    client = await self._ensure_connected()
+                    client = await self._ensure_connected(avoid)
                     for data in payloads:
                         packet = csrmesh.make_packet(self.key, self._next_seq(), data)
                         _LOGGER.debug("TX payload=%s pakke=%s", data.hex(), packet.hex())
@@ -211,7 +219,16 @@ class SGMesh:
 
     # ----------------------------------------------------------------- forbindelse
 
-    def _pick_bridge(self):
+    def _suffix_of(self, mesh_id: int | None) -> str | None:
+        """De sidste 4 hex-tegn i en dæmpers navn (@MK8185 -> 8185) = de sidste 2 bytes af dens MAC."""
+        name = self.names.get(mesh_id) if mesh_id is not None else None
+        return name[-4:].upper() if name else None
+
+    @staticmethod
+    def _addr_suffix(address: str) -> str:
+        return address.replace(":", "").upper()[-4:]
+
+    def _pick_bridge(self, avoid: int | None = None):
         candidates = []
         for info in bluetooth.async_discovered_service_info(self.hass, connectable=True):
             addr = info.address.upper()
@@ -222,16 +239,26 @@ class SGMesh:
                 candidates.append(info)
         if not candidates:
             raise BleakError("Ingen SG-dæmper inden for rækkevidde af en forbindelsesklar Bluetooth-adapter/proxy")
+        # En dæmper reagerer måske ikke på en kommando til sig selv, når den kommer ind over
+        # GATT-forbindelsen. Forbind derfor gennem en anden, hvis der er en.
+        suffix = self._suffix_of(avoid)
+        if suffix and not self.bridge:
+            others = [i for i in candidates if self._addr_suffix(i.address) != suffix]
+            if others:
+                candidates = others
         best = max(candidates, key=lambda i: i.rssi or -999)
         _LOGGER.debug("Bro: %s (%s) RSSI %s via %s; kandidater: %s", best.address, best.name, best.rssi,
                       best.source, ", ".join(f"{i.address}/{i.rssi}" for i in candidates))
         return best.device
 
-    async def _ensure_connected(self) -> BleakClientWithServiceCache:
-        if self._client and self._client.is_connected and time.monotonic() - self._connected_at < MAX_LINK_AGE:
+    async def _ensure_connected(self, avoid: int | None = None) -> BleakClientWithServiceCache:
+        suffix = self._suffix_of(avoid)
+        if (self._client and self._client.is_connected
+                and time.monotonic() - self._connected_at < MAX_LINK_AGE
+                and not (suffix and self._client.address and self._addr_suffix(self._client.address) == suffix)):
             return self._client
         await self._disconnect()
-        device = self._pick_bridge()
+        device = self._pick_bridge(avoid)
         _LOGGER.debug("Forbinder til %s", device.address)
         client = await establish_connection(BleakClientWithServiceCache, device, f"SG {device.address}",
                                             max_attempts=3)

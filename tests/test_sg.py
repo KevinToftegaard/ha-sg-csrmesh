@@ -39,17 +39,17 @@ async def test_setup_and_state(hass: HomeAssistant):
     print(st)
     assert st.state == "on" and st.attributes["brightness"] == round(56 * 255 / 100)
     sent = []
-    async def fake_send(payloads):
+    async def fake_send(payloads, avoid=None):
         sent.extend(payloads)
     mesh._send = fake_send
     await hass.services.async_call("light", "turn_off", {"entity_id": "light.kokken"}, blocking=True)
     assert hass.states.get("light.kokken").state == "off"
     await hass.services.async_call("light", "turn_on", {"entity_id": "light.kokken", "brightness": 102}, blocking=True)
     print([p.hex() for p in sent])
-    assert sent[-1][4:8] == bytes.fromhex("1a2b0128")
+    assert sent[-2][4:8] == bytes.fromhex("1a2b0128")
     assert hass.states.get("light.kokken").attributes["brightness"] == 102
     await hass.services.async_call("light", "turn_on", {"entity_id": "light.kokken"}, blocking=True)
-    assert sent[-1][7] == 40
+    assert sent[-2][7] == 40
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
