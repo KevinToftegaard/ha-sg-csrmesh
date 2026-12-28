@@ -50,12 +50,16 @@ class SGMesh:
         self._pending8003: bytes | None = None
         self._seen: dict[bytes, float] = {}
         self._unsub: CALLBACK_TYPE | None = None
+        self._bad_frames = 0
+        self._resp = {CHAR_8003: True, CHAR_8004: True}
 
     # ----------------------------------------------------------------- start/stop
 
     async def async_start(self) -> None:
         data = await self._store.async_load() or {}
         self._seq = int(data.get("seq", 0))
+        # tid gemmes også, så den aldrig starter forfra (en dæmper kan afvise en gammel tid).
+        self._tid = int(data.get("tid", int(time.time()) & 0xFFFF))
         self._unsub = bluetooth.async_register_callback(
             self.hass,
             self._on_advertisement,
@@ -107,12 +111,20 @@ class SGMesh:
             self._seen = {k: t for k, t in self._seen.items() if now - t < 30}
         res = csrmesh.decrypt_packet(self.key, frame)
         if res is None:
+            self._bad_frames += 1
+            if self._bad_frames in (1, 10, 100):
+                _LOGGER.warning("%s mesh-pakke(r) passer ikke med passphrasen (forkert passphrase?)",
+                                self._bad_frames)
             return False
         self._seen[sig] = now
         _seq, src, plain = res
         if src == csrmesh.SOURCE:
             return True
         status = csrmesh.parse_status(src, plain)
+        _LOGGER.debug("RX fra 0x%04X: %s", src, plain.hex())
+        if status and status[1] != self.location:
+            _LOGGER.warning("Status fra 0x%04X med location 0x%04X, men integrationen er sat til 0x%04X",
+                            src, status[1], self.location)
         if status and status[1] == self.location:
             mesh_id, _loc, on, level = status
             self.last_seen[mesh_id] = now
@@ -127,7 +139,6 @@ class SGMesh:
             return True
         if src in self.devices:
             self.last_seen[src] = now
-        _LOGGER.debug("Mesh-besked fra 0x%04X: %s", src, plain.hex())
         return True
 
     @callback
@@ -169,7 +180,7 @@ class SGMesh:
         return self._seq
 
     async def _save(self) -> None:
-        await self._store.async_save({"seq": self._seq})
+        await self._store.async_save({"seq": self._seq, "tid": self._tid})
 
     async def _send(self, payloads: list[bytes]) -> None:
         async with self._lock:
@@ -177,7 +188,9 @@ class SGMesh:
                 try:
                     client = await self._ensure_connected()
                     for data in payloads:
-                        await self._write(client, csrmesh.make_packet(self.key, self._next_seq(), data))
+                        packet = csrmesh.make_packet(self.key, self._next_seq(), data)
+                        _LOGGER.debug("TX payload=%s pakke=%s", data.hex(), packet.hex())
+                        await self._write(client, packet)
                         await asyncio.sleep(0.15)
                     break
                 except (BleakError, TimeoutError, OSError) as err:
@@ -190,11 +203,11 @@ class SGMesh:
 
     async def _write(self, client: BleakClientWithServiceCache, packet: bytes) -> None:
         if len(packet) <= csrmesh.GATT_PART_MAX:
-            await client.write_gatt_char(CHAR_8004, packet, response=True)
+            await client.write_gatt_char(CHAR_8004, packet, response=self._resp[CHAR_8004])
         else:
-            await client.write_gatt_char(CHAR_8003, packet[:csrmesh.GATT_PART_MAX], response=True)
+            await client.write_gatt_char(CHAR_8003, packet[:csrmesh.GATT_PART_MAX], response=self._resp[CHAR_8003])
             await asyncio.sleep(0.025)
-            await client.write_gatt_char(CHAR_8004, packet[csrmesh.GATT_PART_MAX:], response=True)
+            await client.write_gatt_char(CHAR_8004, packet[csrmesh.GATT_PART_MAX:], response=self._resp[CHAR_8004])
 
     # ----------------------------------------------------------------- forbindelse
 
@@ -210,6 +223,8 @@ class SGMesh:
         if not candidates:
             raise BleakError("Ingen SG-dæmper inden for rækkevidde af en forbindelsesklar Bluetooth-adapter/proxy")
         best = max(candidates, key=lambda i: i.rssi or -999)
+        _LOGGER.debug("Bro: %s (%s) RSSI %s via %s; kandidater: %s", best.address, best.name, best.rssi,
+                      best.source, ", ".join(f"{i.address}/{i.rssi}" for i in candidates))
         return best.device
 
     async def _ensure_connected(self) -> BleakClientWithServiceCache:
@@ -221,6 +236,13 @@ class SGMesh:
         client = await establish_connection(BleakClientWithServiceCache, device, f"SG {device.address}",
                                             max_attempts=3)
         self._pending8003 = None
+        for uuid in (CHAR_8003, CHAR_8004):
+            char = client.services.get_characteristic(uuid)
+            if char is None:
+                await client.disconnect()
+                raise BleakError(f"{device.address} har ikke CSRmesh-karakteristikken {uuid}")
+            self._resp[uuid] = "write" in char.properties
+            _LOGGER.debug("%s: %s", uuid[:8] + "..." + uuid[-12:], char.properties)
         try:
             await client.start_notify(CHAR_8004, self._on8004)
             await client.start_notify(CHAR_8003, self._on8003)
