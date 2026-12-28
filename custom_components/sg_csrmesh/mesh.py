@@ -55,6 +55,8 @@ class SGMesh:
         self._bad_bridges: dict[int, set[str]] = {}
         self._status_events: dict[int, asyncio.Event] = {}
         self._resp = {CHAR_8003: True, CHAR_8004: True}
+        self._chars: dict = {}
+        self._no_resp = False
 
     # ----------------------------------------------------------------- start/stop
 
@@ -109,10 +111,10 @@ class SGMesh:
                           change: bluetooth.BluetoothChange) -> None:
         data = info.service_data.get(SERVICE_FEF1)
         if data and 18 <= len(data) <= 38:
-            self._handle_frame(bytes(data))
+            self._handle_frame(bytes(data), "adv")
 
     @callback
-    def _handle_frame(self, frame: bytes) -> bool:
+    def _handle_frame(self, frame: bytes, how: str = "gatt") -> bool:
         now = time.monotonic()
         sig = frame[:-1]
         if sig in self._seen:
@@ -131,7 +133,7 @@ class SGMesh:
         if src == csrmesh.SOURCE:
             return True
         status = csrmesh.parse_status(src, plain)
-        _LOGGER.debug("RX fra 0x%04X: %s", src, plain.hex())
+        _LOGGER.debug("RX (%s) fra 0x%04X: %s", how, src, plain.hex())
         if status and status[1] != self.location:
             _LOGGER.warning("Status fra 0x%04X med location 0x%04X, men integrationen er sat til 0x%04X",
                             src, status[1], self.location)
@@ -173,6 +175,8 @@ class SGMesh:
             + [csrmesh.status_get_data(mesh_id, self.location)]
         # Dæmperen svarer med sin status. Kommer der intet svar, prøves en anden bro.
         for attempt in range(3):
+            # Andet forsøg skriver uden svar (write-without-response), som en test af GATT-vejen.
+            self._no_resp = attempt == 1
             event = self._status_events[mesh_id] = asyncio.Event()
             await self._send(payloads, avoid=mesh_id)
             bridge = self._client.address.upper() if self._client and self._client.address else None
@@ -188,6 +192,7 @@ class SGMesh:
                     await self._disconnect()
         else:
             _LOGGER.warning("0x%04X svarede ikke på kommandoen", mesh_id)
+        self._no_resp = False
         if on:
             self._set_state(mesh_id, True, lvl)
         else:
@@ -235,12 +240,23 @@ class SGMesh:
             self._schedule_idle()
 
     async def _write(self, client: BleakClientWithServiceCache, packet: bytes) -> None:
+        if self._no_resp:
+            _LOGGER.debug("Skriver uden svar")
+            if len(packet) <= csrmesh.GATT_PART_MAX:
+                await client.write_gatt_char(self._chars[CHAR_8004], packet, response=False)
+            else:
+                await client.write_gatt_char(self._chars[CHAR_8003], packet[:csrmesh.GATT_PART_MAX], response=False)
+                await asyncio.sleep(0.05)
+                await client.write_gatt_char(self._chars[CHAR_8004], packet[csrmesh.GATT_PART_MAX:], response=False)
+            return
         if len(packet) <= csrmesh.GATT_PART_MAX:
-            await client.write_gatt_char(CHAR_8004, packet, response=self._resp[CHAR_8004])
+            await client.write_gatt_char(self._chars[CHAR_8004], packet, response=self._resp[CHAR_8004])
         else:
-            await client.write_gatt_char(CHAR_8003, packet[:csrmesh.GATT_PART_MAX], response=self._resp[CHAR_8003])
+            await client.write_gatt_char(self._chars[CHAR_8003], packet[:csrmesh.GATT_PART_MAX],
+                                         response=self._resp[CHAR_8003])
             await asyncio.sleep(0.025)
-            await client.write_gatt_char(CHAR_8004, packet[csrmesh.GATT_PART_MAX:], response=self._resp[CHAR_8004])
+            await client.write_gatt_char(self._chars[CHAR_8004], packet[csrmesh.GATT_PART_MAX:],
+                                         response=self._resp[CHAR_8004])
 
     # ----------------------------------------------------------------- forbindelse
 
@@ -279,6 +295,7 @@ class SGMesh:
             else:
                 bad.clear()  # alle er prøvet; start forfra
         best = max(candidates, key=lambda i: i.rssi or -999)
+        _LOGGER.debug("Skriver med svar: 8003=%s 8004=%s", self._resp[CHAR_8003], self._resp[CHAR_8004])
         _LOGGER.debug("Bro: %s (%s) RSSI %s via %s; kandidater: %s", best.address, best.name, best.rssi,
                       best.source, ", ".join(f"{i.address}/{i.rssi}" for i in candidates))
         return best.device
@@ -298,18 +315,30 @@ class SGMesh:
         client = await establish_connection(BleakClientWithServiceCache, device, f"SG {device.address}",
                                             max_attempts=3)
         self._pending8003 = None
+        # Find 8003/8004 inde i CSRmesh-tjenesten FEF1 (samme UUID kan findes i flere tjenester),
+        # og brug selve karakteristik-objekterne (handles) i stedet for UUID'er.
+        self._chars = {}
+        for service in client.services:
+            for char in service.characteristics:
+                _LOGGER.debug("GATT: tjeneste %s  karakteristik %s  handle %s  %s",
+                              service.uuid, char.uuid, char.handle, char.properties)
+                if char.uuid.lower() in (CHAR_8003, CHAR_8004) and (
+                        service.uuid.lower() == SERVICE_FEF1 or char.uuid.lower() not in self._chars):
+                    self._chars[char.uuid.lower()] = char
         for uuid in (CHAR_8003, CHAR_8004):
-            char = client.services.get_characteristic(uuid)
+            char = self._chars.get(uuid)
             if char is None:
                 await client.disconnect()
                 raise BleakError(f"{device.address} har ikke CSRmesh-karakteristikken {uuid}")
             self._resp[uuid] = "write" in char.properties
-            _LOGGER.debug("%s: %s", uuid[:8] + "..." + uuid[-12:], char.properties)
+            _LOGGER.debug("Bruger %s: handle %s, skriv med svar=%s", uuid[13:18], char.handle, self._resp[uuid])
         try:
-            await client.start_notify(CHAR_8004, self._on8004)
-            await client.start_notify(CHAR_8003, self._on8003)
+            await client.start_notify(self._chars[CHAR_8004], self._on8004)
+            await client.start_notify(self._chars[CHAR_8003], self._on8003)
+            _LOGGER.debug("Notifikationer slået til på 8003/8004")
         except BleakError as err:
-            _LOGGER.debug("Notifikationer: %s", err)
+            _LOGGER.warning("Kunne ikke slå notifikationer til: %s", err)
+        await asyncio.sleep(0.3)
         self._client = client
         self._connected_at = time.monotonic()
         return client
@@ -319,6 +348,7 @@ class SGMesh:
 
     def _on8004(self, _char, data: bytearray) -> None:
         part = bytes(data)
+        _LOGGER.debug("Notifikation 8004: %s (8003 venter: %s)", part.hex(), bool(self._pending8003))
         pending, self._pending8003 = self._pending8003, None
         self.hass.loop.call_soon_threadsafe(self._feed, pending, part)
 

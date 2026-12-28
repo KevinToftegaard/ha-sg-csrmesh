@@ -90,7 +90,7 @@ PRODUCTS = {
     "GW": "TW LEDDim Smart (Gen4)", "ND": "LEDDim Smart (Gen1)",
 }
 
-VERSION = "0.5"
+VERSION = "0.6"
 SG_OUI = "00:01:C2"     # MAC-præfiks på SG-dæmperne
 
 CACHE_FILE = Path(__file__).with_name("sg_cache.json")
@@ -239,7 +239,14 @@ def save_cache(cache: dict) -> None:
     CACHE_FILE.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+SEQ_OVERRIDE = None
+
+
 def next_seq(cache: dict) -> int:
+    global SEQ_OVERRIDE
+    if SEQ_OVERRIDE is not None:
+        SEQ_OVERRIDE = (SEQ_OVERRIDE + 1) & 0xFFFFFF
+        return SEQ_OVERRIDE
     # Altid stigende: tidsbaseret, men aldrig lavere end sidst.
     seq = max(cache.get("seq", 0) + 1, int(time.time() * 4) & 0xFFFFFF)
     seq &= 0xFFFFFF
@@ -612,6 +619,7 @@ def main():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--pass", dest="passphrase", default="1234", help="netværkets passphrase (standard 1234)")
     common.add_argument("--via", help="forbind gennem denne enhed (fx MK1A2B) i stedet for den stærkeste")
+    common.add_argument("--seq", help="start-sekvensnummer i hex, fx 0xF00000 (test)")
     common.add_argument("--scan", type=float, default=15.0, help="sekunder at scanne før forbindelse (standard 15)")
     p = argparse.ArgumentParser(description="Test af SG Smart CSRmesh-lysdæmpere over Bluetooth.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -643,6 +651,9 @@ def main():
 
     args = p.parse_args()
     print(f"sg_test.py version {VERSION}")
+    if getattr(args, "seq", None):
+        global SEQ_OVERRIDE
+        SEQ_OVERRIDE = int(args.seq, 0) - 1
     if sys.platform == "win32":
         try:
             sys.stdout.reconfigure(encoding="utf-8")
