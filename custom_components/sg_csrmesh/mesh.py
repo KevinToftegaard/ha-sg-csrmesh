@@ -51,6 +51,9 @@ class SGMesh:
         self._seen: dict[bytes, float] = {}
         self._unsub: CALLBACK_TYPE | None = None
         self._bad_frames = 0
+        # Broer der ikke fik en kommando igennem til et bestemt mesh id: {mesh_id: {MAC, ...}}
+        self._bad_bridges: dict[int, set[str]] = {}
+        self._status_events: dict[int, asyncio.Event] = {}
         self._resp = {CHAR_8003: True, CHAR_8004: True}
 
     # ----------------------------------------------------------------- start/stop
@@ -78,14 +81,17 @@ class SGMesh:
         await self._save()
 
     async def _initial_poll(self) -> None:
-        await asyncio.sleep(10)
-        try:
-            # Navnene fortæller hvilken dæmper (MAC) der har hvilket mesh id.
-            await self.async_discover()
-            await asyncio.sleep(3)
-            await self.async_request_status(list(self.devices))
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Første statusforespørgsel fejlede: %s", err)
+        # Proxyen skal først have set dæmperne, så prøv et par gange.
+        for delay in (15, 30, 60, 120, 300):
+            await asyncio.sleep(delay)
+            try:
+                # Navnene fortæller hvilken dæmper (MAC) der har hvilket mesh id.
+                await self.async_discover()
+                await asyncio.sleep(3)
+                await self.async_request_status(list(self.devices))
+                return
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.info("Første kontakt med SG-meshen fejlede (prøver igen): %s", err)
 
     # ----------------------------------------------------------------- lyttere
 
@@ -149,6 +155,8 @@ class SGMesh:
 
     @callback
     def _set_state(self, mesh_id: int, on: bool, level: int) -> None:
+        if (event := self._status_events.get(mesh_id)) is not None:
+            event.set()
         prev = self.states.get(mesh_id)
         if on and level == 0 and prev and prev[1]:
             level = prev[1]  # "tændt på sidste niveau"
@@ -161,8 +169,25 @@ class SGMesh:
     async def async_set_level(self, mesh_id: int, level: int | None, on: bool) -> None:
         """Tænd (evt. på niveau 1-100) eller sluk."""
         lvl = 0 if (not on or level is None) else max(1, min(100, level))
-        await self._send([csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on)] * 2
-                         + [csrmesh.status_get_data(mesh_id, self.location)], avoid=mesh_id)
+        payloads = [csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on)] * 2 \
+            + [csrmesh.status_get_data(mesh_id, self.location)]
+        # Dæmperen svarer med sin status. Kommer der intet svar, prøves en anden bro.
+        for attempt in range(3):
+            event = self._status_events[mesh_id] = asyncio.Event()
+            await self._send(payloads, avoid=mesh_id)
+            bridge = self._client.address.upper() if self._client and self._client.address else None
+            try:
+                await asyncio.wait_for(event.wait(), 2.5)
+                _LOGGER.debug("0x%04X svarede via %s", mesh_id, bridge)
+                break
+            except TimeoutError:
+                _LOGGER.debug("Intet svar fra 0x%04X via %s (forsøg %s)", mesh_id, bridge, attempt + 1)
+                if bridge:
+                    self._bad_bridges.setdefault(mesh_id, set()).add(bridge)
+                async with self._lock:
+                    await self._disconnect()
+        else:
+            _LOGGER.warning("0x%04X svarede ikke på kommandoen", mesh_id)
         if on:
             self._set_state(mesh_id, True, lvl)
         else:
@@ -246,6 +271,13 @@ class SGMesh:
             others = [i for i in candidates if self._addr_suffix(i.address) != suffix]
             if others:
                 candidates = others
+        bad = self._bad_bridges.get(avoid, set()) if avoid is not None else set()
+        if bad and not self.bridge:
+            good = [i for i in candidates if i.address.upper() not in bad]
+            if good:
+                candidates = good
+            else:
+                bad.clear()  # alle er prøvet; start forfra
         best = max(candidates, key=lambda i: i.rssi or -999)
         _LOGGER.debug("Bro: %s (%s) RSSI %s via %s; kandidater: %s", best.address, best.name, best.rssi,
                       best.source, ", ".join(f"{i.address}/{i.rssi}" for i in candidates))
@@ -253,9 +285,12 @@ class SGMesh:
 
     async def _ensure_connected(self, avoid: int | None = None) -> BleakClientWithServiceCache:
         suffix = self._suffix_of(avoid)
+        bad = self._bad_bridges.get(avoid, set()) if avoid is not None else set()
+        addr = (self._client.address or "").upper() if self._client else ""
         if (self._client and self._client.is_connected
                 and time.monotonic() - self._connected_at < MAX_LINK_AGE
-                and not (suffix and self._client.address and self._addr_suffix(self._client.address) == suffix)):
+                and not (suffix and addr and self._addr_suffix(addr) == suffix)
+                and addr not in bad):
             return self._client
         await self._disconnect()
         device = self._pick_bridge(avoid)

@@ -41,6 +41,8 @@ async def test_setup_and_state(hass: HomeAssistant):
     sent = []
     async def fake_send(payloads, avoid=None):
         sent.extend(payloads)
+        for ev in mesh._status_events.values():
+            ev.set()
     mesh._send = fake_send
     await hass.services.async_call("light", "turn_off", {"entity_id": "light.kokken"}, blocking=True)
     assert hass.states.get("light.kokken").state == "off"
