@@ -69,8 +69,8 @@ def level_data(mesh_id: int, location: int, level: int, tid: int, on: bool | Non
                inverted: bool = False) -> bytes:
     """FF03: <loc hi lo> <pwr> <niveau 0-100> <tid lo hi> <white>.
 
-    LEDDim Smart Push (@MK) bruger niveaubyten omvendt: 0 = fuld styrke, 100 = slukket
-    (set i status, FF05). Med inverted sendes 100 - niveau.
+    Kommandoen bruger almindelig lysstyrke (1-100), også på LEDDim Smart Push (@MK), selv om
+    Push melder status omvendt (se parse_status). inverted findes kun til test.
     """
     level = max(0, min(100, int(level)))
     power = on if on is not None else level > 0

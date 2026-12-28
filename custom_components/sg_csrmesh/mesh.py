@@ -172,7 +172,7 @@ class SGMesh:
     async def async_set_level(self, mesh_id: int, level: int | None, on: bool) -> None:
         """Tænd (evt. på niveau 1-100) eller sluk."""
         lvl = 0 if (not on or level is None) else max(1, min(100, level))
-        payloads = [csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on, inverted=True)] * 2 \
+        payloads = [csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on)] * 2 \
             + [csrmesh.status_get_data(mesh_id, self.location)]
         # Dæmperen svarer med sin status. Kommer der intet svar, prøves en anden bro.
         for attempt in range(3):
