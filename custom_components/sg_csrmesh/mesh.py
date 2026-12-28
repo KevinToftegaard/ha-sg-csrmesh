@@ -19,10 +19,10 @@ from .const import CHAR_8003, CHAR_8004, DOMAIN, SERVICE_FEF1, SG_OUI
 _LOGGER = logging.getLogger(__name__)
 
 # En mesh-node lægger typisk GATT-forbindelsen på ca. 10 s efter tilslutning.
-MAX_LINK_AGE = 7.0
+MAX_LINK_AGE = 24 * 3600.0
 # Hold forbindelsen lidt efter sidste kommando, så flere kommandoer kan dele den
 # og statussvaret kan nå at komme.
-LINGER = 3.0
+LINGER = 600.0
 STORE_VERSION = 1
 
 
@@ -57,6 +57,7 @@ class SGMesh:
         self._resp = {CHAR_8003: True, CHAR_8004: True}
         self._chars: dict = {}
         self._no_resp = False
+        self._rx_event = asyncio.Event()
 
     # ----------------------------------------------------------------- start/stop
 
@@ -132,7 +133,7 @@ class SGMesh:
         _seq, src, plain = res
         if src == csrmesh.SOURCE:
             return True
-        status = csrmesh.parse_status(src, plain)
+        status = csrmesh.parse_status(src, plain, inverted=True)
         _LOGGER.debug("RX (%s) fra 0x%04X: %s", how, src, plain.hex())
         if status and status[1] != self.location:
             _LOGGER.warning("Status fra 0x%04X med location 0x%04X, men integrationen er sat til 0x%04X",
@@ -171,7 +172,7 @@ class SGMesh:
     async def async_set_level(self, mesh_id: int, level: int | None, on: bool) -> None:
         """Tænd (evt. på niveau 1-100) eller sluk."""
         lvl = 0 if (not on or level is None) else max(1, min(100, level))
-        payloads = [csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on)] * 2 \
+        payloads = [csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on, inverted=True)] * 2 \
             + [csrmesh.status_get_data(mesh_id, self.location)]
         # Dæmperen svarer med sin status. Kommer der intet svar, prøves en anden bro.
         for attempt in range(3):
@@ -193,6 +194,8 @@ class SGMesh:
         else:
             _LOGGER.warning("0x%04X svarede ikke på kommandoen", mesh_id)
         self._no_resp = False
+        if event.is_set():
+            return  # dæmperens egen status er allerede vist
         if on:
             self._set_state(mesh_id, True, lvl)
         else:
@@ -304,16 +307,16 @@ class SGMesh:
         suffix = self._suffix_of(avoid)
         bad = self._bad_bridges.get(avoid, set()) if avoid is not None else set()
         addr = (self._client.address or "").upper() if self._client else ""
+        del suffix  # en åben forbindelse genbruges; kun en bro der har fejlet for målet skiftes ud
         if (self._client and self._client.is_connected
                 and time.monotonic() - self._connected_at < MAX_LINK_AGE
-                and not (suffix and addr and self._addr_suffix(addr) == suffix)
                 and addr not in bad):
             return self._client
         await self._disconnect()
         device = self._pick_bridge(avoid)
         _LOGGER.debug("Forbinder til %s", device.address)
         client = await establish_connection(BleakClientWithServiceCache, device, f"SG {device.address}",
-                                            max_attempts=3)
+                                            max_attempts=3, disconnected_callback=self._on_disconnected)
         self._pending8003 = None
         # Find 8003/8004 inde i CSRmesh-tjenesten FEF1 (samme UUID kan findes i flere tjenester),
         # og brug selve karakteristik-objekterne (handles) i stedet for UUID'er.
@@ -341,7 +344,29 @@ class SGMesh:
         await asyncio.sleep(0.3)
         self._client = client
         self._connected_at = time.monotonic()
+        await self._wait_ready(client)
         return client
+
+    async def _wait_ready(self, client: BleakClientWithServiceCache) -> None:
+        """Dæmperen videresender først mesh-trafik nogle sekunder efter forbindelsen (set gennem
+        ESPHome-proxy). Send navneforespørgsler, indtil der kommer noget tilbage over forbindelsen."""
+        self._rx_event = asyncio.Event()
+        start = time.monotonic()
+        for _ in range(10):
+            packet = csrmesh.make_packet(self.key, self._next_seq(), csrmesh.name_get_data(self.location))
+            await self._write(client, packet)
+            try:
+                await asyncio.wait_for(self._rx_event.wait(), 1.5)
+                _LOGGER.debug("Forbindelsen er klar efter %.1f s", time.monotonic() - start)
+                return
+            except TimeoutError:
+                continue
+        _LOGGER.warning("Intet svar fra meshen over forbindelsen efter %.0f s", time.monotonic() - start)
+
+    def _on_disconnected(self, client) -> None:
+        _LOGGER.debug("Forbindelsen til %s blev afbrudt", getattr(client, "address", "?"))
+        if self._client is client:
+            self._client = None
 
     def _on8003(self, _char, data: bytearray) -> None:
         self._pending8003 = bytes(data)
@@ -354,9 +379,8 @@ class SGMesh:
 
     @callback
     def _feed(self, pending: bytes | None, part: bytes) -> None:
-        if pending and self._handle_frame(pending + part):
-            return
-        self._handle_frame(part)
+        if (pending and self._handle_frame(pending + part)) or self._handle_frame(part):
+            self._rx_event.set()
 
     def _schedule_idle(self) -> None:
         if self._idle_task:

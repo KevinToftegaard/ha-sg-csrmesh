@@ -65,12 +65,18 @@ def ext_data(dst: int, opcode: int, data: bytes) -> bytes:
     return struct.pack("<H", dst) + struct.pack(">H", opcode) + data
 
 
-def level_data(mesh_id: int, location: int, level: int, tid: int, on: bool | None = None) -> bytes:
-    """FF03: <loc hi lo> <pwr> <niveau 0-100> <tid lo hi> <white>."""
+def level_data(mesh_id: int, location: int, level: int, tid: int, on: bool | None = None,
+               inverted: bool = False) -> bytes:
+    """FF03: <loc hi lo> <pwr> <niveau 0-100> <tid lo hi> <white>.
+
+    LEDDim Smart Push (@MK) bruger niveaubyten omvendt: 0 = fuld styrke, 100 = slukket
+    (set i status, FF05). Med inverted sendes 100 - niveau.
+    """
     level = max(0, min(100, int(level)))
     power = on if on is not None else level > 0
+    raw = (100 - level) if (inverted and power and level) else level
     return ext_data(mesh_id, OP_LEVEL, struct.pack(">H", location) + bytes(
-        [0x01 if power else 0x00, level, tid & 0xFF, (tid >> 8) & 0xFF, 0x00]))
+        [0x01 if power else 0x00, raw, tid & 0xFF, (tid >> 8) & 0xFF, 0x00]))
 
 
 def status_get_data(mesh_id: int, location: int) -> bytes:
@@ -81,8 +87,11 @@ def name_get_data(location: int = 0, dst: int = ADDR_BROADCAST) -> bytes:
     return ext_data(dst, OP_NAME_GET, struct.pack(">H", location))
 
 
-def parse_status(src: int, plain: bytes) -> tuple[int, int, bool, int] | None:
-    """FF05/FF50 -> (mesh_id, location, tændt, niveau 0-100), ellers None."""
+def parse_status(src: int, plain: bytes, inverted: bool = False) -> tuple[int, int, bool, int] | None:
+    """FF05/FF50 -> (mesh_id, location, tændt, niveau 0-100), ellers None.
+
+    inverted: Push-dæmperne melder 100 - lysstyrke, så 100 betyder slukket og 0 fuld styrke.
+    """
     if len(plain) < 8 or plain[2] != 0xFF:
         return None
     op = int.from_bytes(plain[2:4], "big")
@@ -90,6 +99,9 @@ def parse_status(src: int, plain: bytes) -> tuple[int, int, bool, int] | None:
         return None
     data = plain[4:]
     location = int.from_bytes(data[0:2], "big")
+    if inverted:
+        level = 100 - data[3] if data[2] and data[3] <= 100 else 0
+        return src, location, level > 0, level
     on = data[2] != 0
     level = data[3] if on and 0 <= data[3] <= 100 else 0
     return src, location, on, level
