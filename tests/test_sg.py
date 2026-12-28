@@ -37,7 +37,11 @@ async def test_setup_and_state(hass: HomeAssistant):
     await hass.async_block_till_done()
     st = hass.states.get("light.kokken")
     print(st)
-    assert st.state == "on" and st.attributes["brightness"] == round(44 * 255 / 100)
+    assert st.state == "on" and st.attributes["brightness"] == round(56 * 255 / 100)
+    # 100 uden forudgående dæmpning op = slukket (Push melder 100 ved sluk)
+    mesh._handle_frame(frame_from(0x8012, bytes.fromhex("0080ff051a2b0164000013")))
+    await hass.async_block_till_done()
+    assert hass.states.get("light.kokken").state == "off"
     sent = []
     async def fake_send(payloads, avoid=None):
         sent.extend(payloads)

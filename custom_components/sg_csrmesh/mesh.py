@@ -58,6 +58,7 @@ class SGMesh:
         self._chars: dict = {}
         self._no_resp = False
         self._rx_event = asyncio.Event()
+        self._last_status: dict[int, tuple[float, int]] = {}
 
     # ----------------------------------------------------------------- start/stop
 
@@ -133,13 +134,19 @@ class SGMesh:
         _seq, src, plain = res
         if src == csrmesh.SOURCE:
             return True
-        status = csrmesh.parse_status(src, plain, inverted=True)
+        status = csrmesh.parse_status(src, plain)
         _LOGGER.debug("RX (%s) fra 0x%04X: %s", how, src, plain.hex())
         if status and status[1] != self.location:
             _LOGGER.warning("Status fra 0x%04X med location 0x%04X, men integrationen er sat til 0x%04X",
                             src, status[1], self.location)
         if status and status[1] == self.location:
             mesh_id, _loc, on, level = status
+            # Push melder 100 både ved sluk og ved fuld styrke. Fuld styrke regnes kun som tændt,
+            # når den kommer i forlængelse af en dæmpning op (status ≥ 80 inden for 3 s).
+            prev_t, prev_l = self._last_status.get(mesh_id, (0.0, None))
+            self._last_status[mesh_id] = (now, level)
+            if on and level == 100 and not (prev_l is not None and 80 <= prev_l < 100 and now - prev_t < 3):
+                on, level = False, 0
             self.last_seen[mesh_id] = now
             self._set_state(mesh_id, on, level)
             return True
@@ -171,7 +178,8 @@ class SGMesh:
 
     async def async_set_level(self, mesh_id: int, level: int | None, on: bool) -> None:
         """Tænd (evt. på niveau 1-100) eller sluk."""
-        lvl = 0 if (not on or level is None) else max(1, min(100, level))
+        # 99 er højeste niveau vi sender: dæmperen melder 100, når den er slukket.
+        lvl = 0 if (not on or level is None) else max(1, min(99, level))
         payloads = [csrmesh.level_data(mesh_id, self.location, lvl, self._next_tid(), on=on)] * 2 \
             + [csrmesh.status_get_data(mesh_id, self.location)]
         # Dæmperen svarer med sin status. Kommer der intet svar, prøves en anden bro.
